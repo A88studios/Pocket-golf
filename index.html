@@ -290,9 +290,11 @@
 
 </div><!-- #app -->
 
-<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }</script>
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }</script>
 <script type="module">
 import * as THREE from 'three';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 const V3 = THREE.Vector3, Q = THREE.Quaternion;
 const $ = id => document.getElementById(id);
 
@@ -685,14 +687,43 @@ const canvas = $('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.autoClear = false;
 renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.62;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x9fd2f0);
-scene.fog = new THREE.Fog(0xc4e2f2, 260, 1300);
+scene.fog = new THREE.Fog(0xb9d3e3, 380, 2000);
 const camera = new THREE.PerspectiveCamera(62, 1, 0.02, 3000);
-scene.add(new THREE.HemisphereLight(0xdff2ff, 0x3a5a2a, 1.1));
-const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-sun.position.set(-30, 80, 40);
-scene.add(sun);
+// A real sky with a late-morning sun; it also lights the scene through reflections.
+const SUN_DIR = new V3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(90 - 36), THREE.MathUtils.degToRad(215));
+function makeSky(scale) {
+  const sk = new Sky(); sk.scale.setScalar(scale);
+  const u = sk.material.uniforms;
+  u.turbidity.value = 5; u.rayleigh.value = 1.4; u.mieCoefficient.value = 0.004; u.mieDirectionalG.value = 0.85; u.sunPosition.value.copy(SUN_DIR);
+  return sk;
+}
+scene.add(makeSky(5000));
+{
+  const pm = new THREE.PMREMGenerator(renderer), envScene = new THREE.Scene();
+  envScene.add(makeSky(1000));
+  scene.environment = pm.fromScene(envScene).texture;
+  pm.dispose();
+}
+scene.add(new THREE.HemisphereLight(0xd6ecff, 0x40603a, 0.55));
+const sun = new THREE.DirectionalLight(0xfff0d8, 2.4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, near: 10, far: 400 });
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
+scene.add(sun, sun.target);
+// The sun's shadow box follows whatever the camera is looking at.
+const _sunFocus = new V3(), _fwd = new V3();
+function placeSun() {
+  camera.getWorldDirection(_fwd);
+  _sunFocus.copy(camera.position).addScaledVector(_fwd, 25);
+  sun.target.position.copy(_sunFocus);
+  sun.position.copy(_sunFocus).addScaledVector(SUN_DIR, 200);
+}
 function resize() {
   const w = appW || 390, h = appH || 844;   // the page's size as the player sees it (see layoutApp); never 0
   renderer.setSize(w, h, false);
@@ -707,8 +738,111 @@ layoutApp();
 
 // Beyond the hole: plain rough to the horizon. It has a hole cut where the course is (the course dips below
 // zero in places, and an overlapping plane would show through), and meets the course's edge at height 0.
-const outer = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshLambertMaterial({ color: 0x3a7032 }));
+// ---------- Ground textures ----------
+// A tiling grain that breaks up the flat colours up close (blades, clumps), mixed in by world position.
+const detailTex = (() => {
+  const N = 256, cv = document.createElement('canvas'); cv.width = cv.height = N;
+  const g = cv.getContext('2d'), img = g.createImageData(N, N), rnd = seeded(5);
+  const v = new Float32Array(N * N);
+  for (let i = 0; i < N * N; i++) v[i] = rnd();
+  for (let pass = 0; pass < 2; pass++) for (let i = 0; i < N * N; i++) { const x = i % N, y = (i / N) | 0; v[i] = (v[i] * 2 + v[((y + 1) % N) * N + x] + v[y * N + (x + 1) % N]) / 4; }
+  for (let i = 0; i < N * N; i++) { const k = 128 + (v[i] - 0.5) * 300 + (rnd() - 0.5) * 60; img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = clamp(k, 0, 255); img.data[i * 4 + 3] = 255; }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(cv); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8;
+  return t;
+})();
+function groundMat(params) {
+  const m = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0, envMapIntensity: 0.6, ...params });
+  m.onBeforeCompile = sh => {
+    sh.uniforms.detail = { value: detailTex };
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec2 vWuv;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWuv = (modelMatrix * vec4(position, 1.0)).xz;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform sampler2D detail;\nvarying vec2 vWuv;')
+      .replace('#include <map_fragment>', '#include <map_fragment>\nfloat gd = texture2D(detail, vWuv * 0.6).r * 0.55 + texture2D(detail, vWuv * 0.07).r * 0.45;\ndiffuseColor.rgb *= 0.8 + 0.4 * gd;');
+  };
+  return m;
+}
+const noise2 = (x, z) => Math.sin(x * 0.043 + Math.sin(z * 0.031) * 2) * 0.5 + Math.sin(z * 0.057 + Math.cos(x * 0.027) * 1.7) * 0.35 + Math.sin((x + z) * 0.11) * 0.15;
+function paintGround(hl) {
+  const B = hl.bounds;
+  const px = Math.max(0.25, Math.max(B.w, B.d) / 2048);
+  const W = Math.ceil(B.w / px), H = Math.ceil(B.d / px);
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d'), img = g.createImageData(W, H), d = img.data;
+  const rnd = seeded(11), fr = fringeR(hl);
+  const C = {
+    rough: [56, 104, 44], cut: [74, 134, 56], fwA: [98, 172, 74], fwB: [86, 156, 64], grA: [108, 190, 92], grB: [98, 178, 84],
+    fringe: [82, 152, 64], sand: [236, 220, 178], lip: [176, 156, 112], water: [40, 92, 120], bank: [66, 92, 50], tee: [96, 170, 76],
+  };
+  for (let j = 0; j < H; j++) {
+    const z = B.z0 + (j + 0.5) * px;
+    for (let i = 0; i < W; i++) {
+      const x = B.x0 + (i + 0.5) * px;
+      let c = null;
+      for (const w of hl.water) { const r = ellR(w, x, z); if (r < 1) c = C.water; else if (r < 1.07 && !c) c = C.bank; }
+      if (!c) for (const b of hl.bunkers) { const r = ellR(b, x, z); if (r < 1) { const gr = (rnd() - 0.5) * 18; c = r > 0.9 ? C.lip : [C.sand[0] + gr, C.sand[1] + gr, C.sand[2] + gr]; break; } }
+      if (!c) {
+        const gr = ellR(hl.green, x, z);
+        if (gr < 1) {
+          const c0 = Math.floor((x + z * 0.4 + 1000) / 3) % 2 ? C.grA : C.grB;
+          const e = 0.15, gx = (terRaw(hl, x + e, z) - terRaw(hl, x - e, z)) / (2 * e), gz = (terRaw(hl, x, z + e) - terRaw(hl, x, z - e)) / (2 * e);
+          const k = 1 + clamp(-(gx * 0.6 + gz * 0.9) * 9, -0.2, 0.2);
+          c = [c0[0] * k, c0[1] * k, c0[2] * k];
+        } else if (gr < fr) c = C.fringe;
+        else {
+          const t = hl.teeBox, onTee = x > t[0] && x < t[2] && z > t[1] && z < t[3];
+          const fd = fairwayDist(hl, x, z) - hl.fairway.w / 2;
+          if (onTee) c = Math.floor((x + 1000) / 2) % 2 ? C.tee : C.fwB;
+          else if (fd < 0) c = Math.floor((z + 1000) / 9) % 2 ? C.fwA : C.fwB;
+          else if (fd < 2.5) c = C.cut;
+          else { const n = 1 + noise2(x, z) * 0.12 - clamp((fd - 2.5) / 40, 0, 0.12); c = [C.rough[0] * n, C.rough[1] * n, C.rough[2] * n]; }
+        }
+      }
+      const n = 1 + (rnd() - 0.5) * 0.06, k = (j * W + i) * 4;
+      d[k] = c[0] * n; d[k + 1] = c[1] * n; d[k + 2] = c[2] * n; d[k + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return tex;
+}
+
+const outer = new THREE.Mesh(new THREE.BufferGeometry(), groundMat({ color: 0x3c6a30 }));
+outer.receiveShadow = true;
 scene.add(outer);
+const hills = new THREE.Group();
+scene.add(hills);
+const hillGeo = new THREE.SphereGeometry(1, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2);
+function buildHills(B, hi) {
+  hills.clear();
+  const rnd = seeded(300 + hi * 7), cx = (B.x0 + B.x1) / 2, cz = (B.z0 + B.z1) / 2;
+  for (let i = 0; i < 34; i++) {
+    const a = (i / 34) * Math.PI * 2 + rnd() * 0.15, dist = 900 + rnd() * 700;
+    const m = new THREE.Mesh(hillGeo, new THREE.MeshStandardMaterial({ color: new THREE.Color().setHSL(0.28 + rnd() * 0.05, 0.32, 0.22 + rnd() * 0.08), roughness: 1 }));
+    m.position.set(cx + Math.cos(a) * dist, -2, cz + Math.sin(a) * dist);
+    m.scale.set(260 + rnd() * 300, 35 + rnd() * 55, 220 + rnd() * 240);
+    m.rotation.y = rnd() * 3;
+    hills.add(m);
+  }
+}
+
+// Water: a glassy surface with slow ripples that reflects the sky.
+const waterNormals = (() => {
+  const N = 256, cv = document.createElement('canvas'); cv.width = cv.height = N;
+  const g = cv.getContext('2d'), img = g.createImageData(N, N);
+  const h = (x, y) => Math.sin(x * 0.18 + Math.sin(y * 0.11) * 2) + Math.sin(y * 0.23 + Math.cos(x * 0.07) * 3) * 0.7 + Math.sin((x - y) * 0.31) * 0.3;
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const dx = h(x + 1, y) - h(x - 1, y), dy = h(x, y + 1) - h(x, y - 1), k = (y * N + x) * 4;
+    img.data[k] = 128 + dx * 40; img.data[k + 1] = 128 + dy * 40; img.data[k + 2] = 255; img.data[k + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(cv); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(6, 6);
+  return t;
+})();
+const waterMat = new THREE.MeshStandardMaterial({ color: 0x1f5f80, roughness: 0.06, metalness: 0.1, transparent: true, opacity: 0.93, normalMap: waterNormals, normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.3 });
+
 function buildOuter(B) {
   const s = new THREE.Shape();
   s.moveTo(-4000, -4000); s.lineTo(4000, -4000); s.lineTo(4000, 4000); s.lineTo(-4000, 4000); s.lineTo(-4000, -4000);
@@ -743,52 +877,6 @@ scene.add(courseGroup);
 let trees = [];      // {x, z, s} for ball strikes
 let builtHole = -1;
 
-function paintGround(hl) {
-  const B = hl.bounds;
-  const px = Math.max(0.25, Math.max(B.w, B.d) / 2048);
-  const W = Math.ceil(B.w / px), H = Math.ceil(B.d / px);
-  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
-  const g = cv.getContext('2d');
-  const img = g.createImageData(W, H), d = img.data;
-  const rnd = seeded(11);
-  const fr = fringeR(hl);
-  const C = {
-    rough: [58, 112, 50], fwA: [94, 168, 76], fwB: [84, 154, 68], grA: [106, 186, 94], grB: [97, 175, 86],
-    fringe: [80, 150, 66], sand: [228, 212, 162], sandEdge: [196, 178, 128], water: [48, 104, 164],
-  };
-  for (let j = 0; j < H; j++) {
-    const z = B.z0 + (j + 0.5) * px;
-    for (let i = 0; i < W; i++) {
-      const x = B.x0 + (i + 0.5) * px;
-      let c = C.rough, inside = false;
-      for (const w of hl.water) if (ellR(w, x, z) < 1) { c = C.water; inside = true; }
-      if (!inside) for (const b of hl.bunkers) { const r = ellR(b, x, z); if (r < 1) { c = r > 0.9 ? C.sandEdge : C.sand; inside = true; break; } }
-      if (!inside) {
-        const gr = ellR(hl.green, x, z);
-        if (gr < 1) {
-          const c0 = Math.floor((x + 1000) / 2.5) % 2 ? C.grA : C.grB;
-          const e = 0.15, gx = (terRaw(hl, x + e, z) - terRaw(hl, x - e, z)) / (2 * e), gz = (terRaw(hl, x, z + e) - terRaw(hl, x, z - e)) / (2 * e);
-          const k = 1 + clamp(-(gx * 0.6 + gz * 0.9) * 9, -0.22, 0.22);
-          c = [c0[0] * k, c0[1] * k, c0[2] * k];
-        }
-        else if (gr < fr) c = C.fringe;
-        else {
-          const t = hl.teeBox;
-          const onTee = x > t[0] && x < t[2] && z > t[1] && z < t[3];
-          if (onTee || fairwayDist(hl, x, z) < hl.fairway.w / 2) c = Math.floor((z + 1000) / 8) % 2 ? C.fwA : C.fwB;
-        }
-      }
-      const n = 1 + (rnd() - 0.5) * 0.07;
-      const k = (j * W + i) * 4;
-      d[k] = c[0] * n; d[k + 1] = c[1] * n; d[k + 2] = c[2] * n; d[k + 3] = 255;
-    }
-  }
-  g.putImageData(img, 0, 0);
-  const tex = new THREE.CanvasTexture(cv);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
-  return tex;
-}
 function groundMesh(hl, x0, x1, z0, z1, step, tex, offset) {
   const B = hl.bounds;
   const nx = Math.max(1, Math.round((x1 - x0) / step)), nz = Math.max(1, Math.round((z1 - z0) / step));
@@ -808,15 +896,30 @@ function groundMesh(hl, x0, x1, z0, z1, step, tex, offset) {
   geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   geo.setIndex(idx);
   geo.computeVertexNormals();
-  const mat = new THREE.MeshLambertMaterial({ map: tex });
+  const mat = groundMat({ map: tex });
   if (offset) { mat.polygonOffset = true; mat.polygonOffsetFactor = -1; mat.polygonOffsetUnits = -2; }
-  return new THREE.Mesh(geo, mat);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = true;
+  return mesh;
 }
 
-const trunkGeo = new THREE.CylinderGeometry(0.18, 0.3, 3, 6); trunkGeo.translate(0, 1.5, 0);
-const leafGeo = new THREE.ConeGeometry(2.6, 7, 8); leafGeo.translate(0, 6, 0);
-const trunkMat = new THREE.MeshLambertMaterial({ color: 0x6b4a2b });
-const leafMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+const trunkGeo = new THREE.CylinderGeometry(0.16, 0.3, 3.2, 7); trunkGeo.translate(0, 1.6, 0);
+const pineGeo = mergeGeometries([
+  new THREE.ConeGeometry(2.7, 4.2, 9).translate(0, 3.6, 0),
+  new THREE.ConeGeometry(2.1, 3.6, 9).translate(0, 5.6, 0),
+  new THREE.ConeGeometry(1.4, 3.0, 9).translate(0, 7.4, 0),
+]);
+const oakGeo = (() => {
+  const r = seeded(4), parts = [];
+  for (let i = 0; i < 6; i++) {
+    const s = 1.5 + r() * 1.1, g = new THREE.IcosahedronGeometry(s, 1);
+    g.translate((r() - 0.5) * 2.8, 4.6 + r() * 2.2, (r() - 0.5) * 2.8);
+    parts.push(g);
+  }
+  return mergeGeometries(parts);
+})();
+const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5a3e26, roughness: 1 });
+const leafMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, flatShading: true });
 function plantTrees(hl, hi) {
   const B = hl.bounds, rnd = seeded(97 + hi * 31), list = [];
   const fr = fringeR(hl), t0 = hl.fairway.pts[0], tN = hl.fairway.pts[hl.fairway.pts.length - 1];
@@ -829,29 +932,47 @@ function plantTrees(hl, hi) {
     if (hl.bunkers.some(b => ellR(b, x, z) < 1.6) || hl.water.some(w => ellR(w, x, z) < 1.3)) return false;
     return true;
   };
-  const area = B.w * B.d, n = Math.round(area / 260);
+  const n = Math.round(B.w * B.d / 230);
   for (let i = 0; i < n * 3 && list.length < n; i++) {
     const x = B.x0 + 6 + rnd() * (B.w - 12), z = B.z0 + 6 + rnd() * (B.d - 12);
-    if (ok(x, z)) list.push({ x, z, s: 0.75 + rnd() * 0.6, y: terRaw(hl, x, z) });
+    if (ok(x, z)) list.push({ x, z, s: 0.75 + rnd() * 0.6, y: terRaw(hl, x, z), pine: rnd() < 0.45 });
   }
-  // A ring outside the hole so the horizon isn't bare.
-  for (let i = 0; i < 260; i++) {
-    const side = rnd() * 4 | 0, f = rnd(), out = 6 + rnd() * 90;
+  for (let i = 0; i < 420; i++) {
+    const side = rnd() * 4 | 0, f = rnd(), out = 5 + rnd() * 140;
     const x = side === 0 ? B.x0 - out : side === 1 ? B.x1 + out : B.x0 + f * B.w;
     const z = side === 2 ? B.z0 - out : side === 3 ? B.z1 + out : B.z0 + f * B.d;
-    list.push({ x, z, s: 0.8 + rnd() * 0.7, y: -0.03 });
+    list.push({ x, z, s: 0.8 + rnd() * 0.8, y: -0.03, pine: rnd() < 0.5 });
   }
+  const pines = list.filter(t => t.pine), oaks = list.filter(t => !t.pine);
   const tr = new THREE.InstancedMesh(trunkGeo, trunkMat, list.length);
-  const lf = new THREE.InstancedMesh(leafGeo, leafMat, list.length);
-  const m = new THREE.Matrix4(), col = new THREE.Color();
-  const greens = [0x1f5a2a, 0x2a6e31, 0x24603a, 0x2f7536];
-  list.forEach((t, i) => {
-    m.makeScale(t.s, t.s, t.s).setPosition(t.x, t.y, t.z);
-    tr.setMatrixAt(i, m); lf.setMatrixAt(i, m);
-    lf.setColorAt(i, col.setHex(greens[i % 4]));
-  });
-  courseGroup.add(tr, lf);
+  const pm = new THREE.InstancedMesh(pineGeo, leafMat, pines.length || 1);
+  const om = new THREE.InstancedMesh(oakGeo, leafMat, oaks.length || 1);
+  const m = new THREE.Matrix4(), col = new THREE.Color(), q = new Q();
+  const pineCols = [0x1d4a26, 0x23552c, 0x1a4422], oakCols = [0x3b6b2a, 0x46782f, 0x335f25, 0x557d2e];
+  list.forEach((t, i) => { q.setFromAxisAngle(UP, rnd() * 6.28); m.compose(new V3(t.x, t.y, t.z), q, new V3(t.s, t.s, t.s)); tr.setMatrixAt(i, m); });
+  pines.forEach((t, i) => { q.setFromAxisAngle(UP, rnd() * 6.28); m.compose(new V3(t.x, t.y, t.z), q, new V3(t.s, t.s * (0.9 + rnd() * 0.3), t.s)); pm.setMatrixAt(i, m); pm.setColorAt(i, col.setHex(pineCols[i % 3]).offsetHSL(0, 0, (rnd() - 0.5) * 0.05)); });
+  oaks.forEach((t, i) => { q.setFromAxisAngle(UP, rnd() * 6.28); m.compose(new V3(t.x, t.y, t.z), q, new V3(t.s, t.s, t.s)); om.setMatrixAt(i, m); om.setColorAt(i, col.setHex(oakCols[i % 4]).offsetHSL(0, 0, (rnd() - 0.5) * 0.06)); });
+  for (const im of [tr, pm, om]) { im.castShadow = true; }
+  courseGroup.add(tr, pm, om);
   return list;
+}
+
+const flagGeo = new THREE.PlaneGeometry(0.6, 0.38, 12, 6); flagGeo.translate(0.3, -0.19, 0);
+const flagBase = flagGeo.attributes.position.array.slice();
+const flagMat = new THREE.MeshStandardMaterial({ color: 0xe53935, side: THREE.DoubleSide, roughness: 0.8 });
+const flagMesh = new THREE.Mesh(flagGeo, flagMat);
+flagMesh.castShadow = true;
+const flagPin = new THREE.Group();
+function waveFlag(t) {
+  const p = flagGeo.attributes.position, ws = 3.5;
+  const amp = 0.02 + Math.min(ws, 12) * 0.012, sp = 4 + ws * 0.8;
+  for (let i = 0; i < p.count; i++) {
+    const x = flagBase[i * 3], y = flagBase[i * 3 + 1];
+    const droop = (1 - Math.min(1, ws / 4)) * x * 0.5;
+    p.setXYZ(i, x * (1 - droop * 0.3), y - droop * x * 0.4, Math.sin(x * 9 - t * sp) * amp * x * 2 + Math.sin(y * 7 - t * sp * 0.7) * amp * 0.3);
+  }
+  p.needsUpdate = true;
+  flagGeo.computeVertexNormals();
 }
 
 const flagGroup = new THREE.Group();
@@ -860,18 +981,20 @@ function buildHole(hi) {
   if (!hl.bounds) hl.bounds = holeBounds(hl);
   if (builtHole === hi) return;
   builtHole = hi;
-  courseGroup.traverse(o => { if (o.geometry && o.geometry !== trunkGeo && o.geometry !== leafGeo) o.geometry.dispose(); if (o.material && o.material.map) o.material.map.dispose(); });
+  courseGroup.traverse(o => { if (o.isInstancedMesh) o.dispose(); else if (o.geometry && o.geometry !== flagGeo) o.geometry.dispose(); if (o.material && o.material.map) o.material.map.dispose(); });
   courseGroup.clear();
   const B = hl.bounds, tex = paintGround(hl);
   map.ground = tex.image; map.key = '';
   buildOuter(B);
+  buildHills(B, hi);
   courseGroup.add(groundMesh(hl, B.x0, B.x1, B.z0, B.z1, 1, tex, false));
   // A finer patch over the green, so putts sit exactly on the surface.
   const gr = Math.max(...hl.green.r) * fringeR(hl) + 3;
   courseGroup.add(groundMesh(hl, hl.green.c[0] - gr, hl.green.c[0] + gr, hl.green.c[1] - gr, hl.green.c[1] + gr, 0.25, tex, true));
   // Water surface.
   for (const p of hl.water) {
-    const m = new THREE.Mesh(new THREE.CircleGeometry(1, 48), new THREE.MeshLambertMaterial({ color: 0x3f86c6, transparent: true, opacity: 0.88 }));
+    const m = new THREE.Mesh(new THREE.CircleGeometry(1, 48), waterMat);
+    m.receiveShadow = true;
     m.rotation.x = -Math.PI / 2;
     m.rotation.z = -p.rot;
     m.scale.set(p.r[0], p.r[1], 1);
@@ -881,20 +1004,22 @@ function buildHole(hi) {
   trees = plantTrees(hl, hi);
   // Cup and flag.
   const [hx, hz] = hl.cup, hy = terRaw(hl, hx, hz);
-  const cup = new THREE.Mesh(new THREE.CircleGeometry(CUP_R, 40), new THREE.MeshBasicMaterial({ color: 0x0b0f0c }));
+  const onTop = { polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -8 };
+  const cup = new THREE.Mesh(new THREE.CircleGeometry(CUP_R, 40), new THREE.MeshBasicMaterial({ color: 0x0b0f0c, ...onTop }));
   cup.rotation.x = -Math.PI / 2; cup.position.set(hx, hy + 0.004, hz);
-  const rim = new THREE.Mesh(new THREE.RingGeometry(CUP_R, CUP_R + 0.006, 40), new THREE.MeshBasicMaterial({ color: 0xf2f2f2 }));
+  const rim = new THREE.Mesh(new THREE.RingGeometry(CUP_R, CUP_R + 0.006, 40), new THREE.MeshBasicMaterial({ color: 0xf2f2f2, ...onTop }));
   rim.rotation.x = -Math.PI / 2; rim.position.set(hx, hy + 0.0045, hz);
-  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 2.2, 8), new THREE.MeshLambertMaterial({ color: 0xffffff }));
-  pole.position.set(hx, hy + 1.1, hz);
-  const fShape = new THREE.Shape(); fShape.moveTo(0, 0); fShape.lineTo(0.55, -0.17); fShape.lineTo(0, -0.36);
-  const flag = new THREE.Mesh(new THREE.ShapeGeometry(fShape), new THREE.MeshLambertMaterial({ color: 0xe53935, side: THREE.DoubleSide }));
-  flag.position.set(hx, hy + 2.2, hz);
-  courseGroup.add(cup, rim, pole, flag);
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 2.2, 8), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 }));
+  pole.position.set(0, 1.1, 0); pole.castShadow = true;
+  flagMesh.position.set(0, 2.2, 0);
+  flagPin.clear(); flagPin.add(pole, flagMesh); flagPin.position.set(hx, hy, hz);
+  flagPin.rotation.y = 0.6;
+  courseGroup.add(cup, rim, flagPin);
   pinDot.position.set(hx, hy + 2.6, hz);
   // Tee markers.
   for (const sx of [-3, 3]) {
-    const m = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), new THREE.MeshLambertMaterial({ color: 0x2f6fe0 }));
+    const m = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), new THREE.MeshStandardMaterial({ color: 0x2f6fe0, roughness: 0.3 }));
+    m.castShadow = true;
     m.position.set(hl.tee[0] + sx, terRaw(hl, hl.tee[0] + sx, hl.tee[1] + 1) + 0.08, hl.tee[1] + 1);
     courseGroup.add(m);
   }
@@ -914,6 +1039,7 @@ ballShadow.rotation.x = -Math.PI / 2;
 const ballDot = new THREE.Sprite(new THREE.SpriteMaterial({ map: dotTexture('#ffffff', null), sizeAttenuation: false, depthTest: false, transparent: true, opacity: 0.95 }));
 ballDot.scale.set(0.012, 0.012, 1);
 const teePeg = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.0015, 0.05, 8), new THREE.MeshLambertMaterial({ color: 0xffffff }));
+ballMesh.castShadow = true;
 scene.add(ballMesh, ballShadow, ballDot, teePeg);
 const ball = { x: 0, z: 0, y: 0, vx: 0, vz: 0, hy: 0, vy: 0, state: 'rest', drop: 0, lastX: 0, lastZ: 0, crawl: 0 };
 const teeLift = () => (ball.state === 'rest' && ball.teed) ? (CLUBS[clubIdx].head === 'driver' || CLUBS[clubIdx].head === 'wood' ? 0.03 : 0.008) : 0;
@@ -1021,8 +1147,8 @@ const clubGroup = new THREE.Group();
 clubGroup.add(shaft, ...Object.values(HEADS).map(h => h.g));
 // The club is drawn in a second pass on top of the course, so grass never cuts through it.
 const clubScene = new THREE.Scene();
-clubScene.add(new THREE.HemisphereLight(0xdff2ff, 0x3a5a2a, 1.1));
-{ const l = new THREE.DirectionalLight(0xffffff, 1.6); l.position.set(-3, 8, 4); clubScene.add(l); }
+clubScene.add(new THREE.HemisphereLight(0xdff2ff, 0x3a5a2a, 1.7));
+{ const l = new THREE.DirectionalLight(0xffffff, 2.6); l.position.set(-3, 8, 4); clubScene.add(l); }
 clubScene.add(clubGroup);
 
 // Rings: Move target, Aim target, and the landing spot for the current club and power.
@@ -2580,6 +2706,8 @@ function tick(dt) {
   updatePointers();
   updateFloating();
   if (!$('mapPanel').hidden) drawMap();
+  placeSun();
+  { const t = performance.now() / 1000; waveFlag(t); waterNormals.offset.set(t * 0.01, t * 0.006); }
   renderer.clear();
   renderer.render(scene, camera);
   renderer.clearDepth();
